@@ -2,8 +2,8 @@
 // @name         무한대챈 깡계 감지 사이드바
 // @namespace    http://kemomimi.com/
 // @author       원본: kemomimi, 수정: 웅나나
-// @version      3.0
-// @description  글 작성자의 최근 활동을 확인해 깡계 가능성을 표시합니다.
+// @version      3.2
+// @description  프로필 fetch 403 대응: 직접 연 프로필 화면에서 분석하고 글 화면에 결과 표시
 // @homepageURL  https://github.com/aemi8005-lang/anime-community-friend
 // @updateURL    https://raw.githubusercontent.com/aemi8005-lang/anime-community-friend/main/projectmugen.user.js
 // @downloadURL  https://raw.githubusercontent.com/aemi8005-lang/anime-community-friend/main/projectmugen.user.js
@@ -11,9 +11,10 @@
 // @match        https://arca.live/u/*
 // @grant        GM_getValue
 // @grant        GM_setValue
+// @grant        GM_deleteValue
+// @grant        GM_listValues
 // @grant        GM_addValueChangeListener
-// @grant        window.close
-// @noframes
+// @grant        GM_openInTab
 // ==/UserScript==
 
 (function () {
@@ -29,17 +30,24 @@
         MIN_TOTAL_POSTS: 15,             // 이 값 미만이면 깡계 의심
         MIN_CHANNEL_POSTS: 3,            // 이 채널 글이 이 값 미만이면 깡계 의심
         STORAGE_KEY: "detectKkang",
-        CACHE_KEY: "profileResults",      // 확인한 작성자 결과(브라우저에만 저장)
-        CACHE_HOURS: 24,                 // 확인 결과를 다시 쓰는 시간
-        MISSING_CACHE_HOURS: 1,          // "프로필 없음" 결과를 다시 쓰는 시간
-        PROFILE_HASH: "#kkang-check-projectmugen",
+        CACHE_PREFIX: "profile:",        // 분석 결과 저장 키 접두사
+        CACHE_DAYS: 1,                   // 이 일수가 지난 분석 결과는 삭제
+        UNAVAILABLE_CACHE_MS: 10 * 60 * 1000, // 프로필이 404였던 결과를 유지하는 시간
+        RETRY_DELAY_MS: 1500,            // 404일 때 한 번 더 확인하기 전 대기 시간
+        ANALYZE_TIMEOUT_MS: 20000,       // 분석 결과를 기다리는 최대 시간
 
-        // 호감 채널 키워드 목록 (채널명에 포함되는 문자열)
-        HOGAM_CHANNELS: ["게이격리소", "퍼리", "사회", "케모노", "세탁", "툴리우스"],
+        // 자동 분석 (false면 분석하기 버튼을 눌렀을 때만 분석)
+        AUTO_ANALYZE: true,
+        AUTO_INTERVAL_MS: 5000,          // 자동 분석 사이의 최소 간격 (모든 탭 공통)
+        AUTO_PAUSE_MS: 10 * 60 * 1000,   // 분석에 실패하면 자동 분석을 쉬는 시간
+        AUTO_NEXT_KEY: "autoNextAt",     // 다음 자동 분석이 가능한 시각 저장 키
+
+        // 호감 채널 키워드 목록 (채널명에 포함되는 문자열, 빈 문자열은 무시)
+        HOGAM_CHANNELS: [""].filter(name => name.trim() !== ""),
 
         // 활동 히트맵 기반 계정 연식 추정
         ENABLE_HEATMAP_ANALYSIS: true,
-        HEATMAP_INACTIVE_CLASSES: ['pattern-0', 'pattern-5'],
+        HEATMAP_INACTIVE_CLASSES: ['pattern-0'],
         HEATMAP_NEW_ACCOUNT_DAYS: 30,     // 최초 활동이 이 일수 이내면 "최근 생성 추정" 표시
     };
     const RECENT_MS = CONFIG.RECENT_DAYS * 24 * 60 * 60 * 1000;
@@ -47,17 +55,34 @@
     // ────────────────────────────────
     // 진입 조건 체크
     // ────────────────────────────────
-    const isProfilePage = location.pathname.startsWith('/u/');
-    if (!isProfilePage && !location.href.includes(`/b/${CONFIG.CHANNEL_ID}/`)) return;
+    const isProfilePage = location.pathname.startsWith('/u/@');
+    const isArticlePage = location.pathname.startsWith(`/b/${CONFIG.CHANNEL_ID}/`);
+    if (!isProfilePage && !isArticlePage) return;
 
-    const firstLink = document.querySelector('.article-head .info-row .user-info a');
-    if (!isProfilePage && !firstLink) return;
+    // 글 화면에서만 존재 (작성자 링크)
+    const firstLink = isArticlePage
+        ? document.querySelector('.article-head .info-row .user-info a')
+        : null;
+    if (isArticlePage && !firstLink) return;
 
     const sidebar = document.querySelector('aside.sidebar.right-sidebar');
-    if (!isProfilePage && !sidebar) return;
+    if (!sidebar) return;
 
-    const nickname = firstLink ? firstLink.textContent.trim() : '';
-    const targetURL = firstLink ? firstLink.href : '';
+    const targetURL = isProfilePage ? location.href : firstLink.href;
+    const profilePath = getProfilePath(targetURL);
+    if (!profilePath.startsWith('/u/@')) return;
+    const nickname = profilePath.slice('/u/@'.length);
+    const cacheKey = CONFIG.CACHE_PREFIX + profilePath;
+
+    // 인코딩 차이와 끝 슬래시를 없애 글 화면과 프로필 화면이 같은 키를 쓰게 함
+    function getProfilePath(url) {
+        const path = new URL(url, location.href).pathname.replace(/\/+$/, '');
+        try {
+            return decodeURIComponent(path);
+        } catch (e) {
+            return path;
+        }
+    }
 
     // ────────────────────────────────
     // UI 생성
@@ -101,32 +126,37 @@
         return { container, resultDiv };
     }
 
-    // 404만으로는 삭제·닉네임 변경·일시 오류를 구분할 수 없으므로 삭제라고 단정하지 않는다.
-    function showMissingProfile(resultDiv) {
-        resultDiv.textContent = '프로필을 찾을 수 없습니다. (삭제, 닉네임 변경 등) 삭제된 계정이라고 단정할 수 없습니다.';
-        resultDiv.style.color = 'gray';
+    function appendLink(parent, text, href) {
+        const link = document.createElement('a');
+        link.href = href;
+        link.textContent = text;
+        link.target = '_blank';
+        link.style.display = 'block';
+        link.style.marginTop = '6px';
+        link.style.fontSize = '13px';
+        link.style.color = '#007bff';
+        link.style.textDecoration = 'underline';
+        parent.appendChild(link);
+        return link;
     }
 
-    function appendSearchLink(container) {
-        // #태그 제거한 순수 닉네임 추출 (예: "분탕#12312" -> "분탕")
-        const cleanNickname = nickname.split('#')[0].trim();
-
-        const searchLink = document.createElement('a');
-        searchLink.href = `https://arca.live/b/${CONFIG.CHANNEL_ID}?target=nickname&keyword=${encodeURIComponent(cleanNickname)}`;
-        searchLink.textContent = `  ${cleanNickname} 검색하기`;
-        searchLink.target = '_blank';
-        searchLink.style.display = 'block';
-        searchLink.style.marginTop = '6px';
-        searchLink.style.fontSize = '13px';
-        searchLink.style.color = '#007bff';
-        searchLink.style.textDecoration = 'underline';
-        container.appendChild(searchLink);
+    function appendSearchLink(parent) {
+        // 닉네임 뒤 식별번호 제거 (예: "분탕#12312", "분탕/12312" -> "분탕")
+        const cleanNickname = nickname.split(/[#/]/)[0].trim();
+        appendLink(
+            parent,
+            `  ${cleanNickname} 검색하기`,
+            `https://arca.live/b/${CONFIG.CHANNEL_ID}?target=nickname&keyword=${encodeURIComponent(cleanNickname)}`
+        );
     }
 
-    function highlightAuthorAsSuspicious() {
-        firstLink.style.fontSize = '15px';
-        firstLink.style.fontWeight = 'bold';
-        firstLink.style.color = 'red';
+    function styleAuthor(styles) {
+        if (!firstLink) return;
+        firstLink.style.fontSize = '';
+        firstLink.style.fontWeight = '';
+        firstLink.style.color = '';
+        firstLink.style.textDecoration = '';
+        Object.assign(firstLink.style, styles);
     }
 
     function formatDateFromDaysAgo(daysAgo) {
@@ -191,19 +221,6 @@
         };
     }
 
-    function formatAccountAgeLine(stats) {
-        const result = determineAccountAge(stats);
-        if (!result.isNew) return "";
-
-        const dateStr = result.exactDate
-            ? formatExactDate(result.exactDate)
-            : formatDateFromDaysAgo(result.daysAgo);
-
-        return `<hr>` +
-               `<span style="color: red; font-weight: bold;">⚠ 최근 30일내에 생성된 계정임</span><br><br>` +
-               `<span style="color: black;">확인된 최초 활동 : ${result.daysAgo}일 전(${dateStr}) ${result.basis}</span>`;
-    }
-
     // 호감 채널 감지 렌더링
     function formatHogamSection(hogamCounts) {
         let hogamInfo = "";
@@ -216,44 +233,128 @@
         return `<hr><div style="color: #ff0000; font-weight: bold; margin-top: 3px;">${hogamInfo}</div>`;
     }
 
-    function renderResult(resultDiv, container, stats) {
-        const { postCount, channelPostCount, commentCount, isKkang, hogamCounts } = stats;
-        const ageResult = determineAccountAge(stats);
-        const isNewAccount = ageResult.isNew;
+    function formatAccountAgeLine(age) {
+        if (!age.isNew) return "";
+        return `<hr>` +
+               `<span style="color: red; font-weight: bold;">⚠ 최근 30일내에 생성된 계정임</span><br><br>` +
+               `<span style="color: black;">확인된 최초 활동 : ${age.daysAgo}일 전(${age.dateStr})</span>`;
+    }
 
-        const statusText = isKkang
-            ? `<span style="color: red; font-weight: bold;">  깡계 가능성 높음</span>`
-            : `<span style="color: green; font-weight: bold;">  정상 계정</span>`;
+    // record: 프로필 화면에서 저장한 분석 결과
+    function renderRecord(resultDiv, record) {
+        resultDiv.style.color = '';
 
-        const summaryLine =
-            `최근 작성글: ${postCount} / ${CONFIG.CHANNEL_NAME.slice(0, 4)}: ${channelPostCount} / 댓글: ${commentCount}`;
+        if (record.unavailable) {
+            // 404만으로는 계정 상태를 알 수 없으므로 단정하지 않는다.
+            resultDiv.textContent = '활동을 확인할 수 없습니다. (프로필 페이지 404 응답)';
+            resultDiv.style.color = 'gray';
+            styleAuthor({});
+        } else {
+            const { postCount, channelPostCount, commentCount, isKkang, hogamCounts, age } = record;
 
-        const hogamSection = formatHogamSection(hogamCounts);
-        const ageSection = formatAccountAgeLine(stats);
+            const statusText = isKkang
+                ? `<span style="color: red; font-weight: bold;">  깡계 가능성 높음</span>`
+                : `<span style="color: green; font-weight: bold;">  정상 계정</span>`;
+            const summaryLine =
+                `최근 작성글: ${postCount} / ${CONFIG.CHANNEL_NAME.slice(0, 4)}: ${channelPostCount} / 댓글: ${commentCount}`;
+            const body = `${statusText}<br>${summaryLine}${formatHogamSection(hogamCounts)}${formatAccountAgeLine(age)}`;
 
-        resultDiv.innerHTML = isKkang
-            ? `<div style="color: red; font-weight: bold;">${statusText}<br>${summaryLine}${hogamSection}${ageSection}</div>`
-            : `${statusText}<br>${summaryLine}${hogamSection}${ageSection}`;
+            resultDiv.innerHTML = isKkang
+                ? `<div style="color: red; font-weight: bold;">${body}</div>`
+                : body;
 
-        if (isKkang) {
-            highlightAuthorAsSuspicious();
+            styleAuthor(isKkang ? { fontSize: '15px', fontWeight: 'bold', color: 'red' } : {});
+
+            // 깡계 의심이거나 30일 내 신규 계정이면 검색 링크 생성 (OR 조건)
+            if (isKkang || age.isNew) appendSearchLink(resultDiv);
         }
 
-        // 깡계 의심이거나 30일 내 신규 계정이면 검색 링크 생성 (OR 조건)
-        if (isKkang || isNewAccount) {
-            appendSearchLink(container);
+        if (isArticlePage) appendAnalyzeLink(resultDiv, '  다시 분석하기');
+    }
+
+    function renderNotAnalyzed(resultDiv, message = '아직 분석하지 않은 계정입니다.') {
+        resultDiv.textContent = message;
+        resultDiv.style.color = 'gray';
+        appendAnalyzeLink(resultDiv, '  분석하기');
+    }
+
+    function appendAnalyzeLink(resultDiv, text) {
+        const link = appendLink(resultDiv, text, targetURL);
+        link.addEventListener('click', event => {
+            // Ctrl/Shift 클릭 등은 브라우저 기본 동작 유지
+            if (event.ctrlKey || event.shiftKey || event.metaKey || event.altKey) return;
+            event.preventDefault();
+            startAnalysis(resultDiv);
+        });
+    }
+
+    // 사용자가 누른 경우에만 프로필을 백그라운드 탭으로 열고, 결과가 저장되면 그 탭을 닫음
+    let pending = null;
+
+    function startAnalysis(resultDiv) {
+        resultDiv.textContent = '분석 중...';
+        resultDiv.style.color = 'gray';
+        styleAuthor({});
+
+        const job = {};
+        pending = job;
+        job.tab = GM_openInTab(targetURL, { active: false, insert: true, setParent: true });
+        job.tab.onclose = () => {
+            if (pending !== job) return;
+            finishAnalysis();
+            renderNotAnalyzed(resultDiv, '분석이 끝나기 전에 탭이 닫혔습니다.');
+        };
+        // 실패하면 원인을 볼 수 있도록 탭은 닫지 않음
+        job.timer = setTimeout(() => {
+            if (pending !== job) return;
+            finishAnalysis();
+            GM_setValue(CONFIG.AUTO_NEXT_KEY, Date.now() + CONFIG.AUTO_PAUSE_MS);
+            renderNotAnalyzed(resultDiv, '분석하지 못했습니다. 열린 프로필 탭을 확인해 주세요.');
+        }, CONFIG.ANALYZE_TIMEOUT_MS);
+    }
+
+    // 저장된 결과가 없는 작성자만, 글 탭이 화면에 보일 때 자동 분석
+    function scheduleAutoAnalysis(resultDiv) {
+        if (document.visibilityState !== 'visible') {
+            document.addEventListener('visibilitychange', () => scheduleAutoAnalysis(resultDiv), { once: true });
+            return;
         }
+        if (pending || GM_getValue(cacheKey, null)) return;
+
+        const wait = GM_getValue(CONFIG.AUTO_NEXT_KEY, 0) - Date.now();
+        if (wait > CONFIG.AUTO_INTERVAL_MS) return; // 실패 후 쉬는 중: 버튼으로만 분석
+        if (wait > 0) {
+            setTimeout(() => scheduleAutoAnalysis(resultDiv), wait);
+            return;
+        }
+
+        GM_setValue(CONFIG.AUTO_NEXT_KEY, Date.now() + CONFIG.AUTO_INTERVAL_MS);
+        startAnalysis(resultDiv);
+    }
+
+    function finishAnalysis() {
+        const job = pending;
+        pending = null;
+        if (job) clearTimeout(job.timer);
+        return job;
     }
 
     // ────────────────────────────────
     // 프로필 페이지 파싱
     // ────────────────────────────────
-    // 오류 코드가 404이고 안내 문구도 계정이 없다는 내용일 때만 인정한다.
-    function isMissingProfilePage(doc) {
+    // 사이드바나 글 제목의 문구를 오인하지 않도록 오류 화면 영역만 검사
+    function isUnavailableProfilePage(doc) {
         const code = doc.querySelector('.error-code');
         if (!code || !/\b404\b/.test(code.textContent)) return false;
         const page = code.closest('.error-page') || doc.querySelector('article');
         return !!page && page.textContent.includes('없는 계정');
+    }
+
+    // 오류 화면 등을 "글 0개 = 깡계"로 오판하지 않기 위한 확인
+    function isReadableProfile(doc) {
+        return !!doc.querySelector('.user-header') &&
+            (!!doc.querySelector('.user-activites .block-part') ||
+             Array.from(doc.querySelectorAll('h5')).some(h5 => h5.textContent.includes('최근 작성')));
     }
 
     function findSectionItems(doc, headerKeyword) {
@@ -288,6 +389,7 @@
         return new Date(Math.min(...allDates.map(d => d.getTime())));
     }
 
+    // 히트맵 보정 기준: 오늘 활동은 히트맵에 아직 없을 수 있어 제외
     function findLatestCalibratableActivityDate(doc, now) {
         const allDates = collectAllUserRecentDatesInDoc(doc);
         const notToday = allDates.filter(d => daysAgoByCalendarDate(now, d) >= 1);
@@ -436,15 +538,49 @@
     }
 
     // ────────────────────────────────
-    // 메인 실행
+    // 분석 결과 저장
     // ────────────────────────────────
-    // 아카라이브가 /u/ 프로필에 대한 스크립트 요청(fetch)을 403으로 거절하므로 자동 조회는 하지 않는다.
-    // 사용자가 버튼으로 프로필을 직접 열면, 열린 페이지를 읽어 결과를 GM 저장소로 글 페이지에 넘긴다.
-    if (isProfilePage) {
-        runOnProfilePage();
-        return;
+    function buildRecord(doc) {
+        if (isUnavailableProfilePage(doc)) return { savedAt: Date.now(), unavailable: true };
+        if (!isReadableProfile(doc)) return null;
+
+        const stats = analyzeProfile(doc);
+        const result = determineAccountAge(stats);
+        const age = { isNew: result.isNew };
+        if (result.isNew) {
+            age.daysAgo = result.daysAgo;
+            age.dateStr = result.exactDate
+                ? formatExactDate(result.exactDate)
+                : formatDateFromDaysAgo(result.daysAgo);
+        }
+
+        return {
+            savedAt: Date.now(),
+            postCount: stats.postCount,
+            channelPostCount: stats.channelPostCount,
+            commentCount: stats.commentCount,
+            isKkang: stats.isKkang,
+            hogamCounts: stats.hogamCounts,
+            age,
+        };
     }
 
+    function pruneOldRecords() {
+        const limit = Date.now() - CONFIG.CACHE_DAYS * 24 * 60 * 60 * 1000;
+        GM_listValues()
+            .filter(key => key.startsWith(CONFIG.CACHE_PREFIX))
+            .forEach(key => {
+                const record = GM_getValue(key, null);
+                // 3.1 이하가 남긴 삭제 판정(deleted)은 오판일 수 있어 버린다.
+                const expired = !record || record.deleted || record.savedAt < limit
+                    || (record.unavailable && record.savedAt < Date.now() - CONFIG.UNAVAILABLE_CACHE_MS);
+                if (expired) GM_deleteValue(key);
+            });
+    }
+
+    // ────────────────────────────────
+    // 메인 실행
+    // ────────────────────────────────
     const { button, isEnabled } = createToggleButton();
     const { container, resultDiv } = buildContainer(button);
     sidebar.prepend(container);
@@ -455,106 +591,40 @@
         return;
     }
 
-    const openButton = document.createElement('button');
-    openButton.style.cssText = 'margin-top:6px;padding:3px 8px;font-size:13px;cursor:pointer;';
-    const extraDiv = document.createElement('div');
-    const profileKey = profileKeyOf(targetURL);
+    pruneOldRecords();
 
-    openButton.addEventListener('click', () => {
-        window.open(targetURL.split('#')[0] + CONFIG.PROFILE_HASH, '_blank');
-    });
-    container.appendChild(openButton);
-    container.appendChild(extraDiv);
-
-    const showEntry = (entry) => {
-        extraDiv.textContent = '';
-        resultDiv.style.color = '';
-        // 이전 결과로 바뀐 작성자 표시를 되돌린다.
-        ['color', 'fontSize', 'fontWeight', 'textDecoration'].forEach((name) => { firstLink.style[name] = ''; });
-        if (!entry) {
-            resultDiv.textContent = '아직 확인하지 않은 작성자입니다.';
+    if (isProfilePage) {
+        const record = buildRecord(document);
+        if (!record) {
+            resultDiv.textContent = "프로필을 읽을 수 없어 판정하지 않았습니다.";
             resultDiv.style.color = 'gray';
-            openButton.textContent = '프로필 열어 확인';
             return;
         }
-        openButton.textContent = '다시 확인';
-        if (entry.missing) {
-            showMissingProfile(resultDiv);
+        // 일시적인 404일 수 있으므로 한 번 새로고침해 같은 결과일 때만 저장
+        const retryKey = 'kkang-retry:' + profilePath;
+        if (record.unavailable && !sessionStorage.getItem(retryKey)) {
+            sessionStorage.setItem(retryKey, '1');
+            resultDiv.textContent = '프로필을 다시 확인하는 중...';
+            setTimeout(() => location.reload(), CONFIG.RETRY_DELAY_MS);
             return;
         }
-        renderResult(resultDiv, extraDiv, reviveStats(entry.stats));
-        const time = document.createElement('div');
-        time.style.cssText = 'font-size:12px;color:gray;margin-top:4px;';
-        time.textContent = `조회 시점: ${new Date(entry.at).toLocaleString('ko-KR')}`;
-        extraDiv.appendChild(time);
-    };
+        sessionStorage.removeItem(retryKey);
+        GM_setValue(cacheKey, record);
+        renderRecord(resultDiv, record);
+        return;
+    }
 
-    showEntry(readCache()[profileKey]);
-    GM_addValueChangeListener(CONFIG.CACHE_KEY, (_key, oldValue, newValue) => {
-        const before = (oldValue || {})[profileKey];
-        const after = (newValue || {})[profileKey];
-        if (after && (!before || before.at !== after.at)) showEntry(after);
+    const saved = GM_getValue(cacheKey, null);
+    if (saved) renderRecord(resultDiv, saved);
+    else renderNotAnalyzed(resultDiv);
+
+    // 다른 탭에서 프로필을 열면 새로고침 없이 결과 갱신
+    GM_addValueChangeListener(cacheKey, (key, oldValue, newValue) => {
+        if (!newValue) return;
+        renderRecord(resultDiv, newValue);
+        const job = finishAnalysis();
+        if (job) job.tab.close();
     });
 
-    function profileKeyOf(url) {
-        const path = new URL(url, location.origin).pathname.replace(/\/+$/, '');
-        try { return decodeURIComponent(path); } catch (e) { return path; }
-    }
-
-    function readCache() {
-        const cache = GM_getValue(CONFIG.CACHE_KEY, {}) || {};
-        // 이전 버전이 남긴 삭제 판정(deleted)은 오판일 수 있어 버린다.
-        const isFresh = (v) => v && !v.deleted
-            && v.at > Date.now() - (v.missing ? CONFIG.MISSING_CACHE_HOURS : CONFIG.CACHE_HOURS) * 60 * 60 * 1000;
-        return Object.fromEntries(Object.entries(cache).filter(([, v]) => isFresh(v)));
-    }
-
-    function reviveStats(stats) {
-        return {
-            ...stats,
-            earliestActivityDate: stats.earliestActivityDate ? new Date(stats.earliestActivityDate) : null,
-        };
-    }
-
-    function runOnProfilePage() {
-        if (!GM_getValue(CONFIG.STORAGE_KEY, false)) return;
-        if (!location.pathname.startsWith('/u/@')) return;
-
-        const openedByButton = location.hash === CONFIG.PROFILE_HASH;
-        const retryKey = 'kkang-missing:' + location.pathname;
-        const hasProfile = Array.from(document.querySelectorAll('h5'))
-            .some(h5 => h5.textContent.includes('최근 작성글'));
-
-        let entry;
-        if (hasProfile) {
-            sessionStorage.removeItem(retryKey);
-            const stats = analyzeProfile(document);
-            entry = {
-                at: Date.now(),
-                stats: {
-                    ...stats,
-                    earliestActivityDate: stats.earliestActivityDate ? stats.earliestActivityDate.toISOString() : null,
-                },
-            };
-        } else if (openedByButton && isMissingProfilePage(document)) {
-            // 일시적인 404일 수 있으므로 한 번 새로고침해 같은 결과일 때만 기록한다.
-            if (!sessionStorage.getItem(retryKey)) {
-                sessionStorage.setItem(retryKey, '1');
-                setTimeout(() => location.reload(), 1500);
-                return;
-            }
-            sessionStorage.removeItem(retryKey);
-            entry = { at: Date.now(), missing: true };
-        } else {
-            return; // 403·점검·사람 확인 화면 등은 판정하지 않는다
-        }
-
-        const cache = readCache();
-        cache[profileKeyOf(location.href)] = entry;
-        const newest = Object.entries(cache).sort((a, b) => b[1].at - a[1].at).slice(0, 500);
-        GM_setValue(CONFIG.CACHE_KEY, Object.fromEntries(newest));
-
-        // 버튼으로 연 탭만 닫는다. 직접 들어온 프로필은 그대로 둔다.
-        if (openedByButton) setTimeout(() => window.close(), 300);
-    }
+    if (!saved && CONFIG.AUTO_ANALYZE) scheduleAutoAnalysis(resultDiv);
 })();
